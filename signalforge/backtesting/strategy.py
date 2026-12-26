@@ -159,6 +159,7 @@ def panel_backtest(
     filter_non_zero_signals: bool = True,
     n_trials: int = 41,
     sr_trials_var: float = 0.04,
+    rebalance_buffer: int = 0,
 ) -> dict[str, float | pd.Series | dict]:
     """Execute a matrix panel backtest on pivoted (Timestamp x Symbol) data.
 
@@ -213,7 +214,29 @@ def panel_backtest(
     else:
         ranks = pred.loc[dates].rank(axis=1, ascending=False)
         effective_k = min(top_k, max(1, px.shape[1]))
-        w = (ranks <= effective_k).astype(float)
+        if rebalance_buffer <= 0:
+            w = (ranks <= effective_k).astype(float)
+        else:
+            # Hysteresis rank buffer: retain existing holdings within top_k + rebalance_buffer
+            w = pd.DataFrame(0.0, index=dates, columns=ranks.columns)
+            prev_held: set = set()
+            for d in dates:
+                r_row = ranks.loc[d].dropna()
+                if r_row.empty:
+                    prev_held = set()
+                    continue
+                kept = {sym for sym in prev_held if sym in r_row.index and r_row.loc[sym] <= (effective_k + rebalance_buffer)}
+                needed = max(0, effective_k - len(kept))
+                if needed > 0:
+                    candidates = r_row.drop(index=list(kept), errors="ignore").sort_values(ascending=True)
+                    added = set(candidates.index[:needed])
+                    held_now = kept | added
+                else:
+                    # If more than effective_k stayed in buffer, keep top effective_k by rank
+                    held_now = set(r_row.loc[list(kept)].sort_values(ascending=True).index[:effective_k])
+                if held_now:
+                    w.loc[d, list(held_now)] = 1.0
+                prev_held = held_now
         row_sums = w.sum(axis=1).replace(0, np.nan)
         w = w.div(row_sums, axis=0).fillna(0.0)
 
