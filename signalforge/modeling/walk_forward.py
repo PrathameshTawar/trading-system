@@ -636,5 +636,6 @@ def compare_baseline_vs_full(
             "dsr_multi": dsr_multi,
         },
         "ic_by_year": full_eval.get("ic_by_year", {}),
+        "full_model_backtest": bt_full,
     }
 
