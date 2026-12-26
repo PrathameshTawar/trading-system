@@ -92,5 +92,27 @@ def test_walk_forward_embargo_prevents_overlap():
         first_test_pos = dates.index(first_test_d)
         
         # Embargo guarantee: gap between last train day and first test day must be >= 6 trading days
+        # Embargo guarantee: gap between last train day and first test day must be >= 6 trading days
         gap = first_test_pos - last_train_pos
         assert gap >= 6, f"Embargo violated: gap between last train date and first test date is {gap} < 6"
+
+
+def test_walk_forward_skips_insufficient_embargo_folds():
+    """Verify both standard and nested evaluators skip folds that cannot satisfy the embargo."""
+    from signalforge.modeling.walk_forward import NestedWalkForwardRegressor, WalkForwardRegressor
+
+    # 20 days with n_splits=4 -> ~5 dates per split, so fold 1 cannot satisfy embargo=6
+    raw_df = generate_synthetic_market_data(days=20, symbols=("SYM1", "SYM2", "SYM3"))
+    factory = FeatureFactory()
+    df = factory.generate(raw_df)
+    dates = [str(d) for d in sorted(df["timestamp"].drop_duplicates().tolist())]
+
+    for cls, method_name in [(WalkForwardRegressor, "evaluate"), (NestedWalkForwardRegressor, "evaluate_nested")]:
+        evaluator = cls(n_splits=4, embargo_days=6)
+        res = getattr(evaluator, method_name)(df, ["return_1d", "return_5d"], target_col="future_return_5d", n_splits=4)
+        folds = res.get("fold_results", [])
+        # Fold 1 (5 train dates, embargo 6) must be skipped; any surviving folds must satisfy gap >= 6
+        assert all(f["split"] != 1 for f in folds), f"{cls.__name__} failed to skip fold 1 with insufficient embargo"
+        for f in folds:
+            gap = dates.index(f["test_start"]) - dates.index(f["train_end"])
+            assert gap >= 6, f"{cls.__name__} embargo violated: gap={gap} < 6"

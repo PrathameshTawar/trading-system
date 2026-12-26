@@ -96,3 +96,18 @@ def test_deflated_sharpe_ratio_computation():
     rets = pd.Series([0.01, -0.005, 0.012, 0.008, -0.002, 0.015, -0.001, 0.009] * 10)
     dsr = compute_deflated_sharpe_ratio(rets, n_trials=5)
     assert 0.0 <= dsr <= 1.0, f"Deflated Sharpe ratio probability must be in [0, 1]: got {dsr}"
+
+
+def test_cross_sectional_zscore_per_date():
+    """Verify per-date cross-sectional standardization has zero mean and zero lookahead."""
+    from signalforge.modeling.walk_forward import cross_sectional_zscore
+
+    df = pd.DataFrame({
+        "timestamp": ["2025-01-01"] * 4 + ["2025-01-02"] * 4,
+        "symbol": ["A", "B", "C", "D"] * 2,
+        "feat": [10.0, 20.0, 30.0, 40.0, 100.0, 200.0, 300.0, 400.0],
+    })
+    z = cross_sectional_zscore(df, ["feat"], date_col="timestamp")
+    assert abs(z.iloc[:4]["feat"].mean()) < 1e-9
+    assert abs(z.iloc[4:]["feat"].mean()) < 1e-9
+    assert np.allclose(z.iloc[:4]["feat"].to_numpy(), z.iloc[4:]["feat"].to_numpy(), atol=1e-9)

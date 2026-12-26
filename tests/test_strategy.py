@@ -45,3 +45,22 @@ def test_equal_weight_drift_turnover():
     res = panel_backtest(df, signal_col="eq_weight_signal", hold=5)
     # Drift-adjusted turnover should be non-zero due to relative price changes
     assert res["turnover"] > 0.0, f"Equal weight turnover should account for drift, got {res['turnover']}"
+
+
+def test_panel_backtest_rebalance_buffer_reduces_turnover():
+    from signalforge.backtesting.strategy import panel_backtest
+
+    dates = pd.date_range("2024-01-01", periods=25, freq="D")
+    rows = []
+    for i, d in enumerate(dates):
+        # 4 symbols; B and C oscillate right around the top_k=2 boundary
+        sigs = {"A": 10.0, "B": 5.0 + (0.2 if i % 2 == 0 else -0.2), "C": 5.0 - (0.2 if i % 2 == 0 else -0.2), "D": 1.0}
+        for sym, s in sigs.items():
+            rows.append({"timestamp": d, "symbol": sym, "open": 100.0 + i * 0.1, "pred": s})
+    df = pd.DataFrame(rows)
+
+    res_no_buf = panel_backtest(df, signal_col="pred", hold=5, top_k=2, rebalance_buffer=0)
+    res_buf = panel_backtest(df, signal_col="pred", hold=5, top_k=2, rebalance_buffer=1)
+    assert res_buf["turnover"] < res_no_buf["turnover"], (
+        f"Expected buffer to reduce turnover: {res_buf['turnover']} vs {res_no_buf['turnover']}"
+    )

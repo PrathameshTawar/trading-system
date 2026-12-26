@@ -84,6 +84,13 @@ def add_price_features(df: pd.DataFrame) -> pd.DataFrame:
 
     out["downside_volatility_20"] = grouped["close"].transform(_downside_vol)
 
+    # Risk-adjusted returns & volatility regime ratios (scale-free, causal)
+    vol_20_safe = out["std_20"].replace(0, np.nan)
+    out["vol_adj_return_5d"] = (out["return_5d"] / (vol_20_safe * np.sqrt(5.0))).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    out["vol_adj_return_20d"] = (out["return_20d"] / (vol_20_safe * np.sqrt(20.0))).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    out["vol_ratio_5_60"] = (out["std_5"] / out["std_60"].replace(0, np.nan)).replace([np.inf, -np.inf], np.nan).fillna(1.0)
+    out["intraday_range_pct"] = ((out["high"] - out["low"]) / out["close"].replace(0, np.nan)).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+
     # Technical momentum signals
     out["rsi_14"] = grouped["close"].transform(lambda s: _rsi(s, 14))
 
