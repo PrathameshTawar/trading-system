@@ -63,7 +63,11 @@ class DailyPipeline:
             elif r.get("Metric") == "Newey-West t-stat":
                 full_tstat = float(r.get("Full Model", 0.0)) if isinstance(r.get("Full Model"), (int, float)) else 0.0
 
-        backtest_results = run_strategy_backtest(features_df, signal_col="prediction", return_col=self.target_col)
+        backtest_results = (
+            baseline_vs_full.get("full_model_backtest")
+            if isinstance(baseline_vs_full, dict) and baseline_vs_full.get("full_model_backtest")
+            else run_strategy_backtest(features_df, signal_col="prediction", return_col=self.target_col)
+        )
 
         # 5. Feature Drift Monitoring
         drift_reports = []
