@@ -139,10 +139,19 @@ def test_nse_holiday_calendar():
 
 
 def test_redesigned_drift_status_gate():
-    ref_df = pd.DataFrame({"f1": np.random.normal(0, 1, 200), "f2": np.random.normal(0, 1, 200)})
-    cur_small = pd.DataFrame({"f1": np.random.normal(0, 1, 20), "f2": np.random.normal(0, 1, 20)})
+    rng = np.random.default_rng(42)
+    ref_df = pd.DataFrame({"f1": rng.normal(0, 1, 200), "f2": rng.normal(0, 1, 200), "f3": rng.normal(0, 1, 200)})
+    cur_small = pd.DataFrame({"f1": rng.normal(0, 1, 20), "f2": rng.normal(0, 1, 20), "f3": rng.normal(0, 1, 20)})
     # Too little data (< 100 rows) must return 'SKIP'
-    assert drift_status(ref_df, cur_small, ["f1", "f2"], min_rows=100) == "SKIP"
+    assert drift_status(ref_df, cur_small, ["f1", "f2", "f3"], min_rows=100) == "SKIP"
+
+    # Normal sample -> OK
+    cur_ok = pd.DataFrame({"f1": rng.normal(0, 1, 150), "f2": rng.normal(0, 1, 150), "f3": rng.normal(0, 1, 150)})
+    assert drift_status(ref_df, cur_ok, ["f1", "f2", "f3"], min_rows=100) == "OK"
+
+    # Fewer available features than min_breaches (2 features, min_breaches=3) should still trigger HIGH when all breach
+    cur_shifted = pd.DataFrame({"f1": rng.normal(5, 1, 150), "f2": rng.normal(5, 1, 150), "f3": rng.normal(0, 1, 150)})
+    assert drift_status(ref_df, cur_shifted, ["f1", "f2"], min_rows=100, min_breaches=3) == "HIGH"
 
 
 def test_data_validation():
