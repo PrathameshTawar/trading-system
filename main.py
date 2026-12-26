@@ -151,6 +151,7 @@ def cmd_live_day(args: argparse.Namespace) -> int:
         ledger,
         signals,
         max_drawdown_pause=bundle.max_drawdown_pause,
+        high_drift=high_drift,
     )
     save_ledger(ledger, args.ledger)
     print(f"Signals: {signal_path}")
@@ -192,7 +193,13 @@ def cmd_quant_step(args: argparse.Namespace) -> int:
     signals.to_csv(desk_path, index=False)
 
     ledger = load_ledger(args.ledger, starting_cash=args.starting_cash, cost_bps=bundle.cost_bps)
-    ledger = paper_step(market, ledger, signals, max_drawdown_pause=bundle.max_drawdown_pause)
+    ledger = paper_step(
+        market,
+        ledger,
+        signals,
+        max_drawdown_pause=bundle.max_drawdown_pause,
+        high_drift=high_drift,
+    )
     save_ledger(ledger, args.ledger)
     export_ledger_to_csv(ledger, args.csv_ledger)
 
