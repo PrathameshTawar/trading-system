@@ -165,3 +165,35 @@ def test_shadow_portfolios_side_by_side(tmp_path: Path):
     assert "momentum_12_1" in res
     assert (tmp_path / "shadow" / "ledger_full_model.json").exists()
     assert (tmp_path / "shadow" / "signal_log_full_model.jsonl").exists()
+
+
+def test_pending_order_blocked_on_high_drift(tmp_path: Path):
+    """Regression test: stale pending buys from t-1 must not execute on day t if high_drift=True."""
+    df = make_sample_df(days=10)
+    dates = sorted(df["timestamp"].unique())
+    day_1 = df[df["timestamp"] <= dates[-2]].copy()
+    day_2 = df[df["timestamp"] <= dates[-1]].copy()
+
+    sig = pd.DataFrame({
+        "signal_date": [dates[-2]],
+        "symbol": ["AAA"],
+        "prediction": [0.05],
+        "weight": [0.20],
+    })
+    ledger = load_ledger(tmp_path / "ledger.json", starting_cash=1_000_000.0)
+    ledger = paper_step(day_1, ledger, sig, signal_log_path=tmp_path / "sig.jsonl")
+    assert ledger["pending"] is not None and len(ledger["pending"]["targets"]) == 1
+
+    # Day 2: HIGH drift triggers; stale pending buy for AAA must be blocked under default block_new policy
+    ledger = paper_step(
+        day_2,
+        ledger,
+        sig,
+        high_drift=True,
+        drift_policy="block_new",
+        signal_log_path=tmp_path / "sig.jsonl",
+    )
+    assert ledger["positions"] == {}
+    assert ledger["risk_state"] == "HIGH_DRIFT"
+    assert ledger["paused"] is False
+    assert ledger["pending"]["targets"] == []

@@ -200,6 +200,8 @@ def paper_step(
     *,
     max_drawdown_pause: float = 0.10,
     flatten_on_pause: bool = True,
+    high_drift: bool = False,
+    drift_policy: str = "block_new",
     signal_log_path: str | Path = "paper/signal_log.jsonl",
     check_holidays: bool = False,
 ) -> dict:
@@ -207,8 +209,9 @@ def paper_step(
     
     1. Validates daily market data
     2. Checks NSE trading holiday calendar (if check_holidays=True)
-    3. Fills yesterday's targets at today's open net of realistic Indian costs + volume slippage
-    4. Marks portfolio to market at close
+    3. Fills yesterday's targets at today's open net of realistic Indian costs + volume slippage,
+       enforcing pause and HIGH-drift risk policies on stale pending orders
+    4. Marks portfolio to market at close and checks drawdown kill switch
     5. Keyed idempotently by session date (prevents duplicate daily entries)
     6. Logs signals to append-only cryptographic JSONL log
     """
@@ -232,6 +235,9 @@ def paper_step(
     if today_bars.empty:
         raise ValueError(f"No bars for session {date_str}; cannot paper trade.")
 
+    if drift_policy not in {"block_new", "flatten", "allow"}:
+        raise ValueError(f"Invalid drift_policy: {drift_policy!r}. Expected 'block_new', 'flatten', or 'allow'.")
+
     # Compute 20-day ADV notional lookup
     adv_20d = {}
     if "volume" in market_df.columns and "close" in market_df.columns:
@@ -245,11 +251,36 @@ def paper_step(
         fill_session = _next_session(market_df, pending["signal_date"])
         if fill_session is not None and fill_session == asof:
             targets = {row["symbol"]: float(row["weight"]) for row in pending.get("targets", [])}
+            fill_bars = _session_bars(market_df, fill_session)
+
             if ledger.get("paused") and flatten_on_pause:
                 targets = {}
-            fill_bars = _session_bars(market_df, fill_session)
-            ledger = _rebalance_at_open(ledger, fill_bars, targets, adv_20d=adv_20d)
-            ledger["last_fill_session"] = date_str
+                ledger = _rebalance_at_open(ledger, fill_bars, targets, adv_20d=adv_20d)
+                ledger["last_fill_session"] = date_str
+            elif high_drift and drift_policy == "flatten":
+                targets = {}
+                send_alert("HIGH", f"HIGH drift flatten policy liquidated pending/open targets on {date_str}.")
+                ledger = _rebalance_at_open(ledger, fill_bars, targets, adv_20d=adv_20d)
+                ledger["last_fill_session"] = date_str
+            elif high_drift and drift_policy == "block_new":
+                # Block stale pending buys / new entries while preserving existing positions untouched
+                existing_syms = set(ledger.get("positions", {}).keys())
+                blocked_syms = [s for s, w in targets.items() if w > 0 and s not in existing_syms]
+                if blocked_syms:
+                    send_alert(
+                        "HIGH",
+                        f"Blocked {len(blocked_syms)} stale pending new-entry order(s) on {date_str} due to HIGH drift.",
+                        {"blocked_symbols": sorted(blocked_syms)},
+                    )
+                # Only allow reductions/exits for currently held positions; do not open new ones
+                if existing_syms:
+                    filtered_targets = {s: w for s, w in targets.items() if s in existing_syms}
+                    ledger = _rebalance_at_open(ledger, fill_bars, filtered_targets, adv_20d=adv_20d)
+                    ledger["last_fill_session"] = date_str
+            else:
+                ledger = _rebalance_at_open(ledger, fill_bars, targets, adv_20d=adv_20d)
+                ledger["last_fill_session"] = date_str
+
             ledger["pending"] = None
 
     equity = mark_to_market(ledger, today_bars)
@@ -263,6 +294,9 @@ def paper_step(
         ledger["paused"] = True
         ledger["pause_reason"] = f"max drawdown {drawdown:.2%} breached"
 
+    risk_state = "PAUSED" if ledger.get("paused") else ("HIGH_DRIFT" if high_drift else "NORMAL")
+    ledger["risk_state"] = risk_state
+
     # Idempotent ledger history update (keyed by date_str)
     hist_entry = {
         "date": date_str,
@@ -270,6 +304,7 @@ def paper_step(
         "cash": ledger["cash"],
         "drawdown": drawdown,
         "paused": ledger["paused"],
+        "risk_state": risk_state,
         "positions": {k: v.get("qty") for k, v in ledger.get("positions", {}).items()},
     }
     existing_hist = ledger.get("history", [])
@@ -277,7 +312,7 @@ def paper_step(
     updated_hist.append(hist_entry)
     ledger["history"] = updated_hist
 
-    if signals is not None and not signals.empty and not ledger.get("paused"):
+    if signals is not None and not signals.empty and not ledger.get("paused") and not (high_drift and drift_policy != "allow"):
         ledger["pending"] = {
             "signal_date": date_str,
             "targets": [
@@ -287,7 +322,7 @@ def paper_step(
         }
         # Commit signals to cryptographic append-only signal log
         log_signals(signals, date_str, path=signal_log_path)
-    elif ledger.get("paused"):
+    elif ledger.get("paused") or (high_drift and drift_policy != "allow"):
         ledger["pending"] = {
             "signal_date": date_str,
             "targets": [],
