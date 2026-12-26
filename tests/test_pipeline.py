@@ -45,3 +45,6 @@ def test_daily_pipeline_runs():
     assert 'walk_forward_metrics' in result
     assert 'backtest_results' in result
     assert isinstance(result['selected_features'], list)
+    bt = result['backtest_results']
+    assert 'net_returns' in bt
+    assert len(bt['net_returns']) > 0, "Expected non-empty net_returns from DailyPipeline backtest"
