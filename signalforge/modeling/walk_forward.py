@@ -4,10 +4,71 @@ import numpy as np
 import pandas as pd
 from scipy.stats import pearsonr, spearmanr
 from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_squared_error, r2_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 from signalforge.modeling.baseline import BASELINE_FEATURE_COLS
 from signalforge.modeling.sanitize import sanitize_frame
+
+
+def cross_sectional_zscore(
+    df: pd.DataFrame,
+    cols: list[str],
+    date_col: str = "timestamp",
+    clip: float = 3.0,
+) -> pd.DataFrame:
+    """Standardize columns cross-sectionally per date (zero lookahead).
+
+    Centers and scales each feature/target across symbols on the same date so
+    models learn cross-sectional alpha rather than market-level beta/regime drift.
+    """
+    if not cols or date_col not in df.columns or df.empty:
+        return df[cols].copy() if cols else pd.DataFrame(index=df.index)
+
+    out = df[cols].astype(float).copy()
+    groups = df[date_col]
+    if groups.nunique() == len(df):
+        # Single symbol per date; cross-sectional z-score would collapse to 0
+        return out
+
+    means = out.groupby(groups, observed=True).transform("mean")
+    stds = out.groupby(groups, observed=True).transform("std").replace(0.0, np.nan)
+    z = (out - means) / stds
+    z = z.replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    if clip is not None and clip > 0:
+        z = z.clip(-clip, clip)
+    return z
+
+
+class CrossSectionalEnsembleRegressor:
+    """Regularized Ridge + shallow RandomForest ensemble for noisy cross-sectional alpha."""
+
+    def __init__(self, linear_weight: float = 0.5, ridge_alpha: float = 25.0, random_state: int = 42):
+        self.linear_weight = float(np.clip(linear_weight, 0.0, 1.0))
+        self.ridge = Pipeline([
+            ("scaler", StandardScaler()),
+            ("ridge", Ridge(alpha=ridge_alpha, random_state=random_state)),
+        ])
+        self.forest = RandomForestRegressor(
+            n_estimators=100,
+            max_depth=4,
+            min_samples_leaf=20,
+            max_features=0.5,
+            random_state=random_state,
+            n_jobs=1,
+        )
+
+    def fit(self, X: pd.DataFrame | np.ndarray, y: pd.Series | np.ndarray):
+        self.ridge.fit(X, y)
+        self.forest.fit(X, y)
+        return self
+
+    def predict(self, X: pd.DataFrame | np.ndarray) -> np.ndarray:
+        p_lin = self.ridge.predict(X)
+        p_rf = self.forest.predict(X)
+        return self.linear_weight * p_lin + (1.0 - self.linear_weight) * p_rf
 
 
 def daily_rank_ic(
@@ -126,13 +187,45 @@ def compute_ic_inference(
 class WalkForwardRegressor:
     """Strict time-series walk-forward evaluator for quantitative models."""
 
-    def __init__(self, model=None, window_type: str = "expanding", n_splits: int = 6, embargo_days: int = 6):
+    def __init__(
+        self,
+        model=None,
+        window_type: str = "expanding",
+        n_splits: int = 6,
+        embargo_days: int = 6,
+        normalize_cs: bool = True,
+    ):
         self.model_factory = (lambda: model) if model is not None else (
-            lambda: RandomForestRegressor(n_estimators=80, max_depth=6, random_state=42, n_jobs=1)
+            lambda: CrossSectionalEnsembleRegressor(linear_weight=0.5, ridge_alpha=25.0, random_state=42)
         )
         self.window_type = window_type
         self.n_splits = n_splits
         self.embargo_days = max(embargo_days, 6)
+        self.normalize_cs = normalize_cs
+
+    @staticmethod
+    def _resolve_embargoed_train_dates(
+        dates: list,
+        raw_train_dates: list | np.ndarray,
+        test_dates: list | np.ndarray,
+        embargo: int,
+    ) -> list:
+        """Filter raw_train_dates to strictly respect the trading-day embargo boundary."""
+        if len(raw_train_dates) == 0 or len(test_dates) == 0:
+            return []
+
+        min_test_date = pd.to_datetime(min(test_dates))
+        min_test_idx = dates.index(min_test_date)
+        cutoff_idx = max(0, min_test_idx - embargo)
+        train_dates = [d for d in raw_train_dates if dates.index(d) < cutoff_idx]
+        if not train_dates:
+            return []
+
+        max_train_idx = dates.index(max(train_dates))
+        assert min_test_idx - max_train_idx >= embargo, (
+            f"Embargo boundary violated: gap={min_test_idx - max_train_idx} < embargo={embargo}"
+        )
+        return train_dates
 
     def evaluate(
         self,
@@ -163,18 +256,14 @@ class WalkForwardRegressor:
                 continue
 
             test_dates = split
-            min_test_date = pd.to_datetime(min(test_dates))
-
             if self.window_type == "expanding":
                 raw_train_dates = dates[: len(dates) - sum(len(s) for s in split_points[i:])]
             else:
                 raw_train_dates = split_points[i - 1]
 
-            min_test_idx = dates.index(min_test_date)
-            cutoff_idx = max(0, min_test_idx - embargo)
-            train_dates = [d for d in raw_train_dates if dates.index(d) < cutoff_idx]
+            train_dates = self._resolve_embargoed_train_dates(dates, raw_train_dates, test_dates, embargo)
             if not train_dates:
-                train_dates = raw_train_dates
+                continue
 
             train_mask = sorted_df[date_col].isin(train_dates)
             test_mask = sorted_df[date_col].isin(test_dates)
@@ -182,11 +271,23 @@ class WalkForwardRegressor:
             if not train_mask.any() or not test_mask.any():
                 continue
 
-            X_train = sanitize_frame(sorted_df.loc[train_mask, feature_cols], feature_cols)
-            y_train = sanitize_frame(sorted_df.loc[train_mask, [target_col]], [target_col])[target_col]
-            X_test = sanitize_frame(sorted_df.loc[test_mask, feature_cols], feature_cols)
-            y_test = sanitize_frame(sorted_df.loc[test_mask, [target_col]], [target_col])[target_col]
-            test_indices = sorted_df.loc[test_mask].index.tolist()
+            train_sub = sorted_df.loc[train_mask].copy()
+            test_sub = sorted_df.loc[test_mask].copy()
+
+            if self.normalize_cs:
+                X_train_cs = cross_sectional_zscore(train_sub, feature_cols, date_col=date_col)
+                y_train_cs = cross_sectional_zscore(train_sub, [target_col], date_col=date_col)
+                X_test_cs = cross_sectional_zscore(test_sub, feature_cols, date_col=date_col)
+                X_train = sanitize_frame(X_train_cs, feature_cols)
+                y_train = sanitize_frame(y_train_cs, [target_col])[target_col]
+                X_test = sanitize_frame(X_test_cs, feature_cols)
+            else:
+                X_train = sanitize_frame(train_sub[feature_cols], feature_cols)
+                y_train = sanitize_frame(train_sub[[target_col]], [target_col])[target_col]
+                X_test = sanitize_frame(test_sub[feature_cols], feature_cols)
+
+            y_test = sanitize_frame(test_sub[[target_col]], [target_col])[target_col]
+            test_indices = test_sub.index.tolist()
 
             model_instance = self.model_factory()
             model_instance.fit(X_train, y_train)
@@ -255,8 +356,22 @@ class WalkForwardRegressor:
 class NestedWalkForwardRegressor(WalkForwardRegressor):
     """Nested Walk-Forward Evaluator: Performs Feature Selection strictly inside each training fold."""
 
-    def __init__(self, model=None, window_type: str = "expanding", n_splits: int = 6, embargo_days: int = 6, top_k: int = 15):
-        super().__init__(model=model, window_type=window_type, n_splits=n_splits, embargo_days=embargo_days)
+    def __init__(
+        self,
+        model=None,
+        window_type: str = "expanding",
+        n_splits: int = 6,
+        embargo_days: int = 6,
+        top_k: int = 15,
+        normalize_cs: bool = True,
+    ):
+        super().__init__(
+            model=model,
+            window_type=window_type,
+            n_splits=n_splits,
+            embargo_days=embargo_days,
+            normalize_cs=normalize_cs,
+        )
         self.top_k = top_k
 
     def evaluate_nested(
@@ -290,18 +405,14 @@ class NestedWalkForwardRegressor(WalkForwardRegressor):
                 continue
 
             test_dates = split
-            min_test_date = pd.to_datetime(min(test_dates))
-
             if self.window_type == "expanding":
                 raw_train_dates = dates[: len(dates) - sum(len(s) for s in split_points[i:])]
             else:
                 raw_train_dates = split_points[i - 1]
 
-            min_test_idx = dates.index(min_test_date)
-            cutoff_idx = max(0, min_test_idx - embargo)
-            train_dates = [d for d in raw_train_dates if dates.index(d) < cutoff_idx]
+            train_dates = self._resolve_embargoed_train_dates(dates, raw_train_dates, test_dates, embargo)
             if not train_dates:
-                train_dates = raw_train_dates
+                continue
 
             train_mask = sorted_df[date_col].isin(train_dates)
             test_mask = sorted_df[date_col].isin(test_dates)
@@ -311,17 +422,28 @@ class NestedWalkForwardRegressor(WalkForwardRegressor):
 
             train_sub = sorted_df.loc[train_mask].copy()
 
+            test_sub = sorted_df.loc[test_mask].copy()
+
             # Execute Feature Selection STRICTLY inside the training fold
             selector = FeatureSelector(min_ic=0.01, max_corr=0.90)
             selected_in_fold = selector.select(train_sub, target_col=target_col, feature_cols=candidate_feature_cols, top_k=self.top_k)
             if not selected_in_fold:
                 selected_in_fold = candidate_feature_cols[: self.top_k]
 
-            X_train = sanitize_frame(train_sub[selected_in_fold], selected_in_fold)
-            y_train = sanitize_frame(train_sub[[target_col]], [target_col])[target_col]
-            X_test = sanitize_frame(sorted_df.loc[test_mask, selected_in_fold], selected_in_fold)
-            y_test = sanitize_frame(sorted_df.loc[test_mask, [target_col]], [target_col])[target_col]
-            test_indices = sorted_df.loc[test_mask].index.tolist()
+            if self.normalize_cs:
+                X_train_cs = cross_sectional_zscore(train_sub, selected_in_fold, date_col=date_col)
+                y_train_cs = cross_sectional_zscore(train_sub, [target_col], date_col=date_col)
+                X_test_cs = cross_sectional_zscore(test_sub, selected_in_fold, date_col=date_col)
+                X_train = sanitize_frame(X_train_cs, selected_in_fold)
+                y_train = sanitize_frame(y_train_cs, [target_col])[target_col]
+                X_test = sanitize_frame(X_test_cs, selected_in_fold)
+            else:
+                X_train = sanitize_frame(train_sub[selected_in_fold], selected_in_fold)
+                y_train = sanitize_frame(train_sub[[target_col]], [target_col])[target_col]
+                X_test = sanitize_frame(test_sub[selected_in_fold], selected_in_fold)
+
+            y_test = sanitize_frame(test_sub[[target_col]], [target_col])[target_col]
+            test_indices = test_sub.index.tolist()
 
             model_instance = self.model_factory()
             model_instance.fit(X_train, y_train)
@@ -461,7 +583,6 @@ def compare_baseline_vs_full(
             df_val.loc[t_idxs, "prediction_ablated"] = p_vals
 
     # 3. Train Final Model on All of df_val & Evaluate ONE Single Pass on Frozen Final Holdout
-    from sklearn.ensemble import RandomForestRegressor
     from signalforge.selection.selector import FeatureSelector
 
     selector = FeatureSelector(min_ic=0.01, max_corr=0.90)
@@ -469,11 +590,11 @@ def compare_baseline_vs_full(
     if not selected_val_features:
         selected_val_features = candidate_feature_cols[:15]
 
-    X_train_final = sanitize_frame(df_val[selected_val_features], selected_val_features)
-    y_train_final = sanitize_frame(df_val[[target_col]], [target_col])[target_col]
-    X_holdout = sanitize_frame(df_holdout[selected_val_features], selected_val_features)
+    X_train_final = sanitize_frame(cross_sectional_zscore(df_val, selected_val_features, date_col=date_col), selected_val_features)
+    y_train_final = sanitize_frame(cross_sectional_zscore(df_val, [target_col], date_col=date_col), [target_col])[target_col]
+    X_holdout = sanitize_frame(cross_sectional_zscore(df_holdout, selected_val_features, date_col=date_col), selected_val_features)
 
-    rf_final = RandomForestRegressor(n_estimators=80, max_depth=6, random_state=42, n_jobs=1)
+    rf_final = CrossSectionalEnsembleRegressor(linear_weight=0.5, ridge_alpha=25.0, random_state=42)
     rf_final.fit(X_train_final, y_train_final)
     holdout_preds = rf_final.predict(X_holdout)
 
