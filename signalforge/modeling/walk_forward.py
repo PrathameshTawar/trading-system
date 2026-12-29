@@ -610,7 +610,7 @@ def compare_baseline_vs_full(
     # Strategy signals on validation set
     oos_df = df_val.copy()
     oos_df["eq_weight_signal"] = 1.0
-    oos_df["mom_12_1_signal"] = oos_df.get("momentum_12_1", oos_df.get("return_60d", oos_df.get("return_5d", 0.0)))
+    oos_df["mom_12_1_signal"] = oos_df["momentum_12_1"] if "momentum_12_1" in oos_df.columns else np.nan
     oos_df["reversal_5d_signal"] = -oos_df.get("return_5d", oos_df.get("return_1d", 0.0))
     oos_df["reversal_lowturnover_signal"] = -0.7 * oos_df.get("return_5d", 0.0) + 0.3 * oos_df.get("momentum_12_1", 0.0)
 
