@@ -216,6 +216,47 @@ def cmd_quant_step(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_orchestrate(args: argparse.Namespace) -> int:
+    """Run the full integrated morning workflow via the Orchestrator."""
+    try:
+        from integrations.orchestrator import Orchestrator
+    except ImportError as exc:
+        print(f"Orchestrator import error: {exc}")
+        return 1
+
+    orch = Orchestrator(
+        model_dir=args.model_dir,
+        market_data=args.input,
+        ledger_path=args.ledger,
+    )
+
+    if args.mode == "snapshot":
+        symbols = [s.strip() for s in args.symbols.split(",")] if args.symbols else None
+        result = orch.market_snapshot(symbols=symbols, with_commentary=not args.no_commentary)
+        print(json.dumps(result, indent=2, default=str))
+
+    elif args.mode == "solana":
+        mints = [s.strip() for s in args.mints.split(",")] if args.mints else None
+        result = orch.solana_risk_screen(mints=mints)
+        print(json.dumps(result, indent=2, default=str))
+
+    elif args.mode == "optimise":
+        result = orch.score_and_optimise(
+            optimisation_method=args.opt_method,
+            signal_alpha=args.signal_alpha,
+        )
+        print(json.dumps(result, indent=2, default=str))
+
+    else:  # "report" (default)
+        orch.print_daily_report(
+            include_solana=not args.no_solana,
+            include_crypto_portfolio=args.crypto_portfolio,
+            optimisation_method=args.opt_method,
+        )
+
+    return 0
+
+
 def cmd_dashboard(args: argparse.Namespace) -> int:
     import http.server
     import socketserver
@@ -323,6 +364,28 @@ def build_parser() -> argparse.ArgumentParser:
     quant_parser.add_argument("--symbols", type=str, default=default_symbols)
     quant_parser.add_argument("--period", type=str, default="2y")
     quant_parser.set_defaults(func=cmd_quant_step)
+
+    orch_parser = subparsers.add_parser(
+        "orchestrate",
+        help="Run the unified orchestrator: market snapshot, signals, Riskfolio, Solana, xAI summary",
+    )
+    orch_parser.add_argument(
+        "--mode",
+        choices=["report", "snapshot", "solana", "optimise"],
+        default="report",
+        help="Workflow mode: full report (default), market snapshot, Solana screen, or portfolio optimisation",
+    )
+    orch_parser.add_argument("--input", type=str, default="data/eod.csv")
+    orch_parser.add_argument("--model-dir", type=str, default="models")
+    orch_parser.add_argument("--ledger", type=str, default="paper/ledger.json")
+    orch_parser.add_argument("--symbols", type=str, default="", help="Comma-separated Yahoo Finance symbols for snapshot mode")
+    orch_parser.add_argument("--mints", type=str, default="", help="Comma-separated Solana mint addresses for solana mode")
+    orch_parser.add_argument("--opt-method", choices=["hrp", "mv", "cvar", "erc"], default="hrp")
+    orch_parser.add_argument("--signal-alpha", type=float, default=0.4)
+    orch_parser.add_argument("--no-commentary", action="store_true", help="Skip xAI commentary")
+    orch_parser.add_argument("--no-solana", action="store_true", help="Skip Solana risk screen in full report")
+    orch_parser.add_argument("--crypto-portfolio", action="store_true", help="Include rotki crypto portfolio in full report")
+    orch_parser.set_defaults(func=cmd_orchestrate)
 
     dash_parser = subparsers.add_parser("dashboard", help="Start local web server for Executive Dark Dashboard")
     dash_parser.add_argument("--port", type=int, default=8000)
