@@ -1,0 +1,37 @@
+# Integration layer — additional dependencies
+# Install with: pip install -r integrations/requirements.txt
+
+# ── LLM providers (install whichever you use) ──────────────────────────────
+# xAI Grok  (also: pip install -e e:/quant/libs/xai-sdk-python)
+xai-sdk>=0.1.0
+
+# Google Gemini
+google-generativeai>=0.8.0
+
+# Anthropic Claude
+anthropic>=0.40.0
+
+# OpenAI ChatGPT
+openai>=1.50.0
+
+# ── Portfolio optimisation ──────────────────────────────────────────────────
+# Riskfolio-Lib (also: pip install -e e:/quant/libs/Riskfolio-Lib)
+riskfolio-lib>=6.0.0
+
+# ── Market data / MCP ──────────────────────────────────────────────────────
+# TradingMCP (also: pip install -e e:/quant/libs/tradingmcp)
+# mcp>=1.0.0
+# yfinance>=0.2.40  (already in main requirements.txt)
+
+# ── Browser automation ─────────────────────────────────────────────────────
+browser-use>=0.1.0
+playwright>=1.40.0
+langchain-openai>=0.1.0    # LLM driver for browser-use
+
+# ── Optional: rotki Python backend ─────────────────────────────────────────
+# pip install -e e:/quant/libs/rotki
+
+# ── Optional: Node.js / Rust tools (installed separately) ──────────────────
+# solana-rugchecker : pnpm install  in e:/quant/libs/solana-rugchecker
+# gmgn-skills       : npm install   in e:/quant/libs/gmgn-skills
+# sol-trade-sdk     : cargo build   in e:/quant/libs/sol-trade-sdk
