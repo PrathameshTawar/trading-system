@@ -15,6 +15,80 @@ from signalforge.pipelines.daily_pipeline import DailyPipeline
 
 
 TOOLS_MANIFEST = [
+    # ── Orchestrator tools (external libs integration) ──────────────────
+    {
+        "name": "daily_report",
+        "description": (
+            "Run the full SignalForge morning workflow: global market snapshot (TradingMCP), "
+            "NSE signal scoring + Riskfolio portfolio optimisation, Solana GMGN trending tokens, "
+            "rug-pull risk checks, and an xAI Grok executive summary."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_solana": {"type": "boolean", "default": True},
+                "include_crypto_portfolio": {"type": "boolean", "default": False},
+                "optimisation_method": {
+                    "type": "string",
+                    "enum": ["hrp", "mv", "cvar", "erc"],
+                    "default": "hrp"
+                }
+            }
+        }
+    },
+    {
+        "name": "market_snapshot",
+        "description": "Fetch global market snapshot (indices, BTC, FX, commodities) via TradingMCP + xAI commentary",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbols": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Yahoo Finance symbols, e.g. ['^NSEI', 'BTC-USD', 'GC=F']"
+                },
+                "with_commentary": {"type": "boolean", "default": True}
+            }
+        }
+    },
+    {
+        "name": "solana_risk_screen",
+        "description": "Screen Solana token mints for rug-pull risk via solana-rugchecker; fetch trending tokens from GMGN",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mints": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Solana token mint addresses to rug-check"
+                },
+                "auto_fetch_trending": {"type": "boolean", "default": True}
+            }
+        }
+    },
+    {
+        "name": "optimise_portfolio",
+        "description": (
+            "Run Riskfolio-Lib portfolio optimisation (HRP, CVaR, mean-variance, ERC) "
+            "on the current NSE signals and return blended weights."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "method": {
+                    "type": "string",
+                    "enum": ["hrp", "mv", "cvar", "erc"],
+                    "default": "hrp"
+                },
+                "signal_alpha": {
+                    "type": "number",
+                    "default": 0.4,
+                    "description": "Blend weight for ML signals (0=pure risk-based, 1=pure ML)"
+                }
+            }
+        }
+    },
+    # ── Original SignalForge tools ───────────────────────────────────────
     {
         "name": "fetch_eod",
         "description": "Download real daily market bars for specified symbols (e.g., RELIANCE, TCS, INFY)",
@@ -66,7 +140,55 @@ TOOLS_MANIFEST = [
 
 def handle_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     """Handler for MCP tool execution."""
-    if name == "fetch_eod":
+
+    # ── Orchestrator tools ──────────────────────────────────────────────
+    if name == "daily_report":
+        try:
+            from integrations.orchestrator import Orchestrator
+            orch = Orchestrator()
+            return orch.daily_report(
+                include_solana=arguments.get("include_solana", True),
+                include_crypto_portfolio=arguments.get("include_crypto_portfolio", False),
+                optimisation_method=arguments.get("optimisation_method", "hrp"),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"error": str(exc)}
+
+    elif name == "market_snapshot":
+        try:
+            from integrations.orchestrator import Orchestrator
+            orch = Orchestrator()
+            return orch.market_snapshot(
+                symbols=arguments.get("symbols"),
+                with_commentary=arguments.get("with_commentary", True),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"error": str(exc)}
+
+    elif name == "solana_risk_screen":
+        try:
+            from integrations.orchestrator import Orchestrator
+            orch = Orchestrator()
+            return orch.solana_risk_screen(
+                mints=arguments.get("mints"),
+                auto_fetch_trending=arguments.get("auto_fetch_trending", True),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"error": str(exc)}
+
+    elif name == "optimise_portfolio":
+        try:
+            from integrations.orchestrator import Orchestrator
+            orch = Orchestrator()
+            return orch.score_and_optimise(
+                optimisation_method=arguments.get("method", "hrp"),
+                signal_alpha=arguments.get("signal_alpha", 0.4),
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"error": str(exc)}
+
+    # ── Original SignalForge tools ───────────────────────────────────────
+    elif name == "fetch_eod":
         raw_syms = arguments.get("symbols", "RELIANCE,TCS,INFY,HDFCBANK")
         symbols = [s.strip().upper() for s in raw_syms.split(",") if s.strip()]
         period = arguments.get("period", "2y")
